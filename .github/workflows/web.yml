@@ -14,6 +14,11 @@ jobs:
         with:
           version: '3.1.64'
       - run: pip install pillow
+      - name: Import original read-only asset bundle
+        run: |
+          mkdir -p tools/assets app/src/main/assets
+          curl -fL https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/tools/assets/surfaces.zip -o tools/assets/surfaces.zip
+          curl -fL https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/app/src/main/assets/background_music1.mp3 -o app/src/main/assets/background_music1.mp3
       - run: python tools/build_scene.py --download
       - run: emcmake cmake -S web -B build-web -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build-web -j2
