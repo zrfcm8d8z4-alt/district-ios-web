@@ -19,6 +19,9 @@ jobs:
           mkdir -p tools/assets app/src/main/assets
           curl -fL https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/tools/assets/surfaces.zip -o tools/assets/surfaces.zip
           curl -fL https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/app/src/main/assets/background_music1.mp3 -o app/src/main/assets/background_music1.mp3
+          for model in sedan player-cycle inspector; do
+            curl -fL "https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/tools/assets/$model.glb.gz" -o "tools/assets/$model.glb.gz"
+          done
       - run: python tools/build_scene.py --download
       - run: emcmake cmake -S web -B build-web -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build-web -j2
@@ -26,7 +29,7 @@ jobs:
           mkdir -p dist
           cp web/index.html web/main.js web/manifest.json dist/
           cp build-web/district.js build-web/district.wasm dist/
-          cp app/src/main/assets/street.glb app/src/main/assets/colliders.txt dist/
+          cp app/src/main/assets/street.glb app/src/main/assets/colliders.txt app/src/main/assets/background_music1.mp3 dist/
           curl -fL https://cdn.jsdelivr.net/npm/filament@1.66.0/filament.js -o dist/filament.js
           curl -fL https://cdn.jsdelivr.net/npm/filament@1.66.0/filament.wasm -o dist/filament.wasm
       - uses: actions/upload-artifact@v4
