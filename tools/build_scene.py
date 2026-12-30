@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+"""Offline GLB generator for an original Russian residential block. No game assets copied."""
+import argparse, array, hashlib, io, json, math, os, random, struct, urllib.request
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+P=argparse.ArgumentParser(); P.add_argument('--download',action='store_true'); args=P.parse_args()
+random.seed(1729)
+base=Path(__file__).resolve().parents[1]
+out=base/'app/src/main/assets';out.mkdir(parents=True,exist_ok=True)
+cache=base/'tools/cache';cache.mkdir(parents=True,exist_ok=True)
+g={'asset':{'version':'2.0','generator':'District original procedural scene'},'scene':0,'scenes':[{'nodes':[]}],'nodes':[],'meshes':[],'materials':[],'accessors':[],'bufferViews':[],'buffers':[{}],'images':[],'textures':[],'samplers':[{'magFilter':9729,'minFilter':9987,'wrapS':10497,'wrapT':10497}]}
+blob=bytearray(); groups={}; colliders=[]; credits=['DISTRICT — Original procedural environment and models.']
+def append(data,target=None,stride=None):
+    while len(blob)%4:blob.append(0)
+    v={'buffer':0,'byteOffset':len(blob),'byteLength':len(data)}
+    if target:v['target']=target
+    if stride:v['byteStride']=stride
+    blob.extend(data);g['bufferViews'].append(v);return len(g['bufferViews'])-1
+def accessor(data,typ,n,component,target=None,limits=None):
+    v=append(data,target);a={'bufferView':v,'componentType':component,'count':n,'type':typ}
+    if limits:a['min'],a['max']=limits
+    g['accessors'].append(a);return len(g['accessors'])-1
+def tex(data,mime='image/jpeg'):
+    bv=append(data);g['images'].append({'bufferView':bv,'mimeType':mime})
+    g['textures'].append({'source':len(g['images'])-1,'sampler':0});return len(g['textures'])-1
+def jpg(img):
+    f=io.BytesIO();img.convert('RGB').save(f,'JPEG',quality=90);return f.getvalue()
+def get_url(url):
+    name=hashlib.sha256(url.encode()).hexdigest()
+    f=cache/name
+    if not f.exists():
+        req=urllib.request.Request(url,headers={'User-Agent':'DistrictPrototype/0.1 (CC0 asset import for Android game)'})
+        with urllib.request.urlopen(req,timeout=18) as r:
+            data=r.read(30*1024*1024+1)
+        if len(data)>30*1024*1024:raise ValueError('Asset exceeds cap')
+        f.write_bytes(data)
+    return f.read_bytes()
+def poly_info(asset):
+    return json.loads(get_url('https://api.polyhaven.com/files/'+asset))
+def remote_tex(asset,key):
+    if not args.download:return None
+    try:
+        if asset not in metadata:metadata[asset]=poly_info(asset)
+        maps=metadata[asset]
+        aliases={'diff':['diffuse','Diffuse','diff','Color','col'],'nor_gl':['nor_gl','Normal','normal'],'arm':['arm','ARM','AO_Rough_Metal']}[key]
+        item=next((maps[k].get('1k') for k in aliases if k in maps and maps[k].get('1k')),None)
+        if not item:
+            print('Map unavailable',asset,key,'available:',list(maps));return None
+        f=item.get('jpg') or item.get('png')
+        if not f:return None
+        img=Image.open(io.BytesIO(get_url(f['url']))).convert('RGB')
+        return tex(jpg(img))
+    except Exception as e:
+        print('Optional material',asset,key, str(e)[:120]);return None
+metadata={}
+def grains(color,kind):
+    size=512;rng=random.Random(100+sum(color));img=Image.new('RGB',(size,size))
+    p=img.load();coarse=Image.new('L',(32,32));coarse.putdata([rng.randrange(90,165) for _ in range(1024)])
+    coarse=coarse.resize((size,size),Image.Resampling.BICUBIC)
+    c=coarse.load()
+    for y in range(size):
+        for x in range(size):
+            delta=(c[x,y]-128)*.45+rng.gauss(0,9 if kind=='asphalt' else 5)
+            p[x,y]=tuple(max(0,min(255,int(v+delta))) for v in color)
+    d=ImageDraw.Draw(img)
+    if kind=='asphalt':
+        for i in range(40):
+            x,y=rng.randint(0,511),rng.randint(0,511)
+            pts=[(x,y)]
+            for j in range(5):x+=rng.randint(-18,20);y+=rng.randint(3,28);pts.append((x,y))
+            d.line(pts, fill=(57,57,54),width=rng.choice([1,1,2]))
+    if kind=='paving':
+        for y in range(0,512,64):
+            d.line((0,y,512,y),fill=(83,83,79),width=2)
+            for x in range(-64,512,128):
+                xx=x+(64 if (y//64)%2 else 0);d.line((xx,y,xx,y+64),fill=(81,81,76),width=2)
+    if kind=='brick':
+        for y in range(0,512,43):
+            d.line((0,y,512,y),fill=(131,118,104),width=3)
+            for x in range(-80,512,128):
+                xx=x+(64 if y//43%2 else 0);d.line((xx,y,xx,y+43), fill=(127,113,102),width=3)
+    return tex(jpg(img))
+def mat(name,color,rough=.8,metal=0,texture=None,normal=None,arm=None,emissive=None):
+    p={'baseColorFactor':list(color)+[1],'metallicFactor':metal,'roughnessFactor':rough}
+    if texture is not None:p['baseColorTexture']={'index':texture}
+    if arm is not None:p['metallicRoughnessTexture']={'index':arm}
+    m={'name':name,'pbrMetallicRoughness':p}
+    if normal is not None:m['normalTexture']={'index':normal,'scale':.65}
+    if arm is not None:m['occlusionTexture']={'index':arm,'strength':.55}
+    if emissive:
+        peak=max(1.,max(emissive))
+        m['emissiveFactor']=[v/peak for v in emissive]
+        if peak>1:
+            m['extensions']={'KHR_materials_emissive_strength':{'emissiveStrength':peak}}
+            if 'KHR_materials_emissive_strength' not in g.setdefault('extensionsUsed',[]):g['extensionsUsed'].append('KHR_materials_emissive_strength')
+    g['materials'].append(m);return len(g['materials'])-1
+def surface(name,asset,color,kind):
+    t=remote_tex(asset,'diff');n=remote_tex(asset,'nor_gl') if t is not None else None;a=remote_tex(asset,'arm') if t is not None else None
+    if t is None:t=grains(color,kind)
+    else:credits.append('CC0 Poly Haven: https://polyhaven.com/a/'+asset)
+    return mat(name,(.85,.85,.85),1,0,t,n,a)
+# Bundled CC0 photographic PBR maps. Builds fail if the bundle is incomplete.
+import zipfile
+surface_maps=zipfile.ZipFile(base/'tools/assets/surfaces.zip')
+def bundled_surface(name,asset,rough=1):
+    def image(key):return tex(surface_maps.read(asset+'/'+key+'.jpg'))
+    return mat(name,(.85,.85,.85),rough,0,image('diff'),image('nor_gl'),image('arm'))
+    # Maps are embedded directly in the output GLB.
+asphalt=bundled_surface('Weathered asphalt','asphalt_02')
+wall=bundled_surface('Weathered concrete','concrete_wall_001')
+basewall=mat('Weathered foundation',(.39,.38,.35),.95,texture=grains((168,162,150),'concrete'))
+brick=bundled_surface('Warm brick','brick_wall_001')
+pavement=bundled_surface('Sidewalk concrete','concrete_wall_001',.9)
+soil=bundled_surface('Grass and soil','grass_path_2')
+credits.extend('CC0 Poly Haven: https://polyhaven.com/a/'+a for a in ('asphalt_02','concrete_wall_001','brick_wall_001','grass_path_2'))
+white=mat('Road paint / frames',(.81,.8,.71),.84)
+yellow=mat('Crosswalk ochre',(.87,.64,.10),.85)
+curb=mat('Concrete edging',(.50,.49,.45),.9)
+black=mat('Dark steel',(.035,.043,.046),.5,.4)
+rubber=mat('Rubber',(.026,.029,.03),.97)
+steel=mat('Galvanized metal',(.34,.38,.39),.42,.65)
+window_mats=[mat('Glass '+str(i),c,.22,.15) for i,c in enumerate([(.095,.135,.17),(.13,.19,.225),(.19,.235,.25),(.095,.12,.14),(.24,.22,.19)])]
+window_glint=mat('Glass light reflection',(.31,.38,.42),.34,.1)
+roof=mat('Bitumen roof',(.105,.11,.105),.93)
+bark=mat('Bark',(.18,.12,.075),.95,texture=grains((147,119,89),'concrete'))
+foliage=[mat('Leaves '+str(i),col,.91) for i,col in enumerate([(.115,.23,.065),(.19,.29,.085),(.22,.35,.095),(.13,.28,.10),(.29,.38,.13)])]
+for material in foliage:g['materials'][material]['doubleSided']=True
+red=mat('Tail lamp',(.6,.026,.012),.25,0,emissive=(.04,0,0))
+headlamp=mat('Head light',(.74,.79,.80),.18,.1,emissive=(.10,.10,.08))
+chrome=mat('Trim',(.60,.62,.62),.2,.92)
+cloth=mat('Dark blue jacket',(.065,.105,.15),.9,texture=grains((170,175,184),'concrete'))
+jeans=mat('Dark denim',(.09,.12,.17),.95)
+skin=mat('Skin',(.55,.35,.235),.7)
+hair=mat('Hair',(.06,.046,.032),.88)
+shoe=mat('Shoes',(.05,.051,.056),.85)
+light=mat('Lamp glass',(.88,.9,.82),.25,emissive=(.1,.1,.07))
+def sign(text,bg,fg=(240,240,230)):
+    img=Image.new('RGB',(1024,256),bg); d=ImageDraw.Draw(img); 
+    try: font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',94)
+    except: font=ImageFont.load_default()
+    box=d.textbbox((0,0),text,font=font);d.text(((1024-box[2])/2,(256-box[3])/2),text,fill=fg,font=font)
+    return mat('Sign '+text,(1,1,1),.7,texture=tex(jpg(img)))
+market_sign=sign('ПРОДУКТЫ',(33,77,47))
+address_sign=sign('УЛ. СЕВЕРНАЯ • 8',(31,59,103))
+plate=sign('А 642 МР 77',(220,220,212),(28,33,35))
+cross_sign=sign('▲',(20,73,170))
+def bucket(group,material):
+    return groups.setdefault(group,{}).setdefault(material,([],[],[],[]))
+def tri(group,material,points,uvs=None,normal=None):
+    p,n,u,idx=bucket(group,material);k=len(p)//3
+    if normal is None:
+        a=[points[1][i]-points[0][i] for i in range(3)];b=[points[2][i]-points[0][i] for i in range(3)]
+        v=(a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]);l=math.sqrt(sum(i*i for i in v)) or 1;normal=tuple(i/l for i in v)
+    p.extend(points[0]+points[1]+points[2]); n.extend(sum(normal,()) if isinstance(normal[0],tuple) else normal*3); u.extend(sum(uvs or [(0,0),(1,0),(1,1)],()));idx.extend([k,k+1,k+2])
+def quad(group,m,a,b,c,d,uv=(1,1),norm=None):
+    sx,sy=uv
+    tri(group,m,[a,b,c],[(0,sy),(sx,sy),(sx,0)],norm)
+    tri(group,m,[a,c,d],[(0,sy),(sx,0),(0,0)],norm)
+def box(group,m,x,y,z,w,h,d,repeat=1,solid=False):
+    x0,x1=x-w/2,x+w/2;y0,y1=y-h/2,y+h/2;z0,z1=z-d/2,z+d/2
+    a=(x0,y0,z0);b=(x1,y0,z0);c=(x1,y1,z0);e=(x0,y1,z0)
+    A=(x0,y0,z1);B=(x1,y0,z1);C=(x1,y1,z1);E=(x0,y1,z1)
+    quad(group,m,b,a,e,c,(w/repeat,h/repeat))
+    quad(group,m,A,B,C,E,(w/repeat,h/repeat))
+    quad(group,m,a,A,E,e,(d/repeat,h/repeat))
+    quad(group,m,B,b,c,C,(d/repeat,h/repeat))
+    quad(group,m,e,E,C,c,(d/repeat,w/repeat))
+    quad(group,m,a,b,B,A,(w/repeat,d/repeat))
+    if solid:colliders.append((x,y,z,w,h,d))
+def cyl(group,m,x,y,z,r,h,segments=16,axis='y'):
+    def pt(i,end):
+        t=i*2*math.pi/segments; a=r*math.cos(t);b=r*math.sin(t)
+        if axis=='x':return (x+end*h/2,y+a,z+b)
+        return (x+a,y+end*h/2,z+b)
+    for i in range(segments):
+        a,b,c,d=pt(i,-1),pt(i+1,-1),pt(i+1,1),pt(i,1)
+        if axis=='x':
+            quad(group,m,a,b,c,d)
+            tri(group,m,[(x-h/2,y,z),b,a]);tri(group,m,[(x+h/2,y,z),d,c])
+        else:
+            quad(group,m,b,a,d,c)
+            tri(group,m,[(x,y-h/2,z),a,b]);tri(group,m,[(x,y+h/2,z),c,d])
+def ellipsoid(group,m,x,y,z,rx,ry,rz,seg=12,rings=8):
+    def p(i,j):
+        a=i*math.pi/rings;t=j*2*math.pi/seg
+        return (x+rx*math.sin(a)*math.cos(t),y+ry*math.cos(a),z+rz*math.sin(a)*math.sin(t))
+    def normal(v):
+        n=((v[0]-x)/rx**2,(v[1]-y)/ry**2,(v[2]-z)/rz**2)
+        l=math.sqrt(sum(i*i for i in n)) or 1
+        return tuple(i/l for i in n)
+    def smooth(a,b,c):
+        tri(group,m,[a,b,c],normal=(normal(a),normal(b),normal(c)))
+    for i in range(rings):
+        for j in range(seg):
+            a,b,c,d=p(i,j),p(i+1,j),p(i+1,j+1),p(i,j+1)
+            if i==0:smooth(a,c,b)
+            elif i==rings-1:smooth(a,d,b)
+            else:smooth(a,d,c);smooth(a,c,b)
+def face_panel(group,m,x,y,z,w,h,side):
+    if side==1:quad(group,m,(x-w/2,y-h/2,z),(x+w/2,y-h/2,z),(x+w/2,y+h/2,z),(x-w/2,y+h/2,z))
+    else:quad(group,m,(x+w/2,y-h/2,z),(x-w/2,y-h/2,z),(x-w/2,y+h/2,z),(x+w/2,y+h/2,z))
+# Road, courtyards, sidewalk and markings
+box('Ground',soil,0,-.17,0,144,.32,144,3)
+box('Road',asphalt,0,.005,0,10,.06,140,5)
+box('Road',asphalt,0,.009,-14,140,.06,8,5)
+for s in (-1,1):
+    box('Road',pavement,s*6.2,.053,0,2.4,.15,100,1.3,solid=True)
+    box('Road',curb,s*5.10,.08,0,.18,.18,100,1,solid=True)
+    box('Road',asphalt,s*9.6,.02,17,4.2,.065,42,4)
+    for z in range(-48,49,6):box('Road',white,s*7.7,.064,z,.10,.006,2.5)
+for z in range(-47,48,7):
+    if abs(z+14)>7 and abs(z-1)>4:box('Road',white,0,.042,z,.095,.006,3.8)
+for x in range(-46,46,6):
+    if abs(x)>7:box('Road',white,x,.045,-14,3.5,.006,.10)
+for z in (-8,2):
+    for i in range(15):
+        box('Road',white if i%2==0 else yellow,-4.55+i*.65,.044,z,.37,.008,2.7)
+joint=mat('Paving joints',(.22,.215,.20),.97)
+for side in (-1,1):
+    for zz in range(-48,49):
+        box('Paving joints',joint,side*6.2,.131,zz,2.18,.006,.018)
+    for xx in (5.65,6.22,6.78):
+        box('Paving joints',joint,side*xx,.131,0,.014,.006,98)
+for z in (-32,-5,19,40):
+    for s in (-1,1):
+        box('Path',pavement,s*14,.03,z,14,.075,1.7,1.3,solid=True)
+# Panel apartment buildings. Front and back detailed, entrances, balconies, beams and air conditioners.
+def building(group,x,z,w,d,floors,style=0):
+    h=floors*2.85+.80
+    box(group,wall if style!=1 else brick,x,h/2,z,w,h,d,2,True)
+    box(group,basewall,x,.46,z,w+.10,.9,d+.10,1.4)
+    box(group,roof,x,h+.13,z,w+.38,.30,d+.38,2)
+    for signZ in [-1,1]:
+        zz=z+signZ*(d/2+.035)
+        for floor in range(floors):
+            yy=1.95+floor*2.85
+            box(group,basewall,x, floor*2.85+.85,zz,w+.08,.075,.09,2)
+            count=int(w/2.5)
+            for j in range(count):
+                xx=x-w/2+1.35+j*(w-2.7)/max(1,count-1)
+                if floor==0 and j in [count//2]:continue
+                box(group,basewall,xx,yy,zz,1.46,1.60,.07)
+                box(group,white,xx,yy,zz+signZ*.055,1.34,1.48,.055)
+                face_panel(group,random.choice(window_mats),xx,yy,zz+signZ*.09,1.21,1.35,signZ)
+                box(group,white,xx,yy,zz+signZ*.102,.055,1.35,.04)
+                box(group,white,xx,yy+.29,zz+signZ*.103,1.2,.05,.04)
+                box(group,curb,xx,yy-.79,zz+signZ*.12,1.50,.095,.31,1)
+                if (j+floor)%5==0:
+                    face_panel(group,window_glint,xx+.25,yy+.33,zz+signZ*.112,.18,.52,signZ)
+                if floor>0 and j%4==1:
+                    bz=zz+signZ*.68
+                    box(group,curb,xx,yy-.92,bz,1.88,.17,1.15,1)
+                    box(group,basewall,xx,yy-.45,bz+signZ*.58,1.86,.70,.09,1)
+                    box(group,steel,xx,yy-.13,bz+signZ*.58,1.94,.075,.07)
+                    for dx in [-.91,.91]:box(group,steel,xx+dx,yy-.44,bz,.055,.86,1.17)
+                if floor>0 and (j*7+floor)%11==0:
+                    box(group,white,xx+.82,yy-.52,zz+signZ*.16,.58,.42,.3)
+                    for i in range(5):box(group,black,xx+.82,yy-.66+i*.06,zz+signZ*.34,.45,.025,.02)
+        doorx=x;doorz=zz+signZ*.10
+        box(group,black,doorx,1.13,doorz,1.72,2.26,.12)
+        box(group,steel,doorx,1.15,doorz+signZ*.08,1.53,2.12,.08)
+        box(group,black,doorx,1.23,doorz+signZ*.15,.66,.82,.04)
+        box(group,chrome,doorx+.55,1.03,doorz+signZ*.17,.08,.23,.04)
+        box(group,curb,doorx,.30,doorz+signZ*.55,2.5,.30,1.1)
+        box(group,curb,doorx,.12,doorz+signZ*1.1,2.6,.24,.8)
+        box(group,roof,doorx,2.6,doorz+signZ*.72,2.55,.14,1.5)
+        if signZ==1:face_panel(group,address_sign,doorx+2.35,2.18,doorz+.05,1.80,.42,1)
+    # End facades, narrow window strips and panel seams.
+    for signX in [-1,1]:
+        xx=x+signX*(w/2+.055)
+        for f in range(floors):
+            yy=1.95+f*2.85
+            for zz in [z-d*.26,z+d*.26]:
+                box(group,white,xx,yy,zz,.07,1.42,1.28)
+                box(group,random.choice(window_mats),xx+signX*.05,yy,zz,.04,1.28,1.16)
+                box(group,white,xx+signX*.08,yy,zz,.04,1.28,.05)
+            box(group,basewall,xx,f*2.85+.85,z,.09,.075,d,2)
+for i,(x,z,w,d,f,s) in enumerate([(-26,23,24,12,5,0),(27,22,25,11,5,1),(-27,-34,24,12,6,0),(26,-34,23,13,5,0),(-32,-1,16,10,3,1),(0,-45,18,6,5,0)]):
+    building('Block'+str(i),x,z,w,d,f,s)
+# Detailed facade additions: rain pipes, entrance lighting and balcony railings.
+for bi,(bx,bz,bw,bd,bf,bs) in enumerate([(-26,23,24,12,5,0),(27,22,25,11,5,1),(-27,-34,24,12,6,0),(26,-34,23,13,5,0),(-32,-1,16,10,3,1),(0,-45,18,6,5,0)]):
+    group='Block'+str(bi)
+    for side in (-1,1):
+        zz=bz+side*(bd/2+.18)
+        for xx in (bx-bw/2+.35,bx+bw/2-.35):
+            cyl(group,steel,xx,bf*2.85/2,zz,.065,bf*2.85,12)
+        box(group,light,bx,2.38,zz+side*.23,.26,.12,.19)
+        for f in range(1,bf):
+            for j in range(int(bw/2.5)):
+                if j%4!=1:continue
+                xx=bx-bw/2+1.35+j*(bw-2.7)/max(1,int(bw/2.5)-1)
+                for k in range(7):
+                    box(group,steel,xx-.84+k*.28,1.95+f*2.85-.40,zz+side*1.10,.025,.66,.025)
+# Traffic signal housings with separate named lamp meshes.
+signal_colors=[mat('Signal red',(.65,.015,.008),.25,emissive=(.7,.01,.005)),mat('Signal amber',(.8,.35,.01),.25,emissive=(.8,.32,.01)),mat('Signal green',(.015,.65,.08),.25,emissive=(.01,.7,.08))]
+for i,(xx,zz,side) in enumerate([(5.7,-9.5,1),(-5.7,-18.5,-1)]):
+    cyl('SignalBody'+str(i),steel,xx,1.9,zz,.075,3.8,16)
+
+    box('SignalBody'+str(i),black,xx,3.35,zz,.32,.95,.25)
+    for j,m in enumerate(signal_colors):
+        yy=3.65-j*.30
+        ellipsoid('SignalLamp%d_%d'%(i,j),m,xx,yy,zz+side*.14,.105,.105,.045,16,8)
+        box('SignalBody'+str(i),black,xx,yy+.12,zz+side*.18,.26,.045,.18)
+
+# One-storey local shop, recessed storefront and canopy.
+box('Shop',brick,25,2.1,-1,16,4.2,8,2,True)
+box('Shop',roof,25,4.25,-1,16.3,.25,8.4)
+for xx in [19.3,22.0,28.0,30.7]:
+    box('Shop',black,xx,1.7,3.06,2.30,2.5,.11)
+    face_panel('Shop',window_mats[1],xx,1.7,3.14,2.13,2.36,1)
+    box('Shop',steel,xx,1.7,3.19,.06,2.36,.06)
+box('Shop',black,25,1.35,3.11,2.55,2.7,.12)
+face_panel('Shop',window_mats[2],25,1.38,3.195,2.35,2.5,1)
+box('Shop',chrome,25,1.38,3.24,.06,2.5,.08)
+face_panel('Shop',market_sign,25,3.5,3.15,7.2,1.05,1)
+box('Shop',pavement,25,.07,4.0,17,.14,2.3,1)
+box('Shop',roof,25,2.94,3.65,7.6,.12,1.45)
+# Organic trees: branched trunks and thousands of two-sided, shaped leaves.
+def branch(group,a,b,r0,r1,steps=9):
+    vec=tuple(b[i]-a[i] for i in range(3));l=math.sqrt(sum(v*v for v in vec));axis=tuple(v/l for v in vec)
+    cross=lambda v,w:(v[1]*w[2]-v[2]*w[1],v[2]*w[0]-v[0]*w[2],v[0]*w[1]-v[1]*w[0])
+    u=cross(axis,(0,0,1));ul=math.sqrt(sum(v*v for v in u));u=tuple(v/ul for v in u);v=cross(axis,u)
+    def p(i,base,r):
+        t=i*2*math.pi/steps;return tuple(base[k]+r*(u[k]*math.cos(t)+v[k]*math.sin(t)) for k in range(3))
+    for i in range(steps):quad(group,bark,p(i,a,r0),p(i+1,a,r0),p(i+1,b,r1),p(i,b,r1))
+def leaf(group,center,scale,m):
+    x,y,z=center;a=random.uniform(0,math.tau);b=random.uniform(-1,1)
+    ux,uy,uz=math.cos(a),b*.5,math.sin(a);vx,vy,vz=-math.sin(a),random.uniform(-.45,.45),math.cos(a)
+    A=(x-ux*scale,y-uy*scale,z-uz*scale);B=(x+vx*scale*.56,y+vy*scale*.56,z+vz*scale*.56)
+    C=(x+ux*scale,y+uy*scale,z+uz*scale);D=(x-vx*scale*.56,y-vy*scale*.56,z-vz*scale*.56);M=(x,y+scale*.23,z)
+    tri(group,m,[A,B,M]);tri(group,m,[B,C,M]);tri(group,m,[C,D,M]);tri(group,m,[D,A,M])
+for i,(x,z) in enumerate([(12,31),(-12,33),(12,23),(-12,22),(12,12),(-13,10),(15,-4),(-13,-3),(15,-24),(-15,-27),(13,42),(-13,44),(40,12),(-42,10),(40,-23),(-41,-22),(-13,-42),(13,-42)]):
+    group='Trees'+str(i//3);ht=random.uniform(4.7,6.6)
+    branch(group,(x,0,z),(x+.10,ht*.90,z-.08),.21,.035,12)
+    colliders.append((x,1.25,z,.55,2.5,.55))
+    for j in range(13):
+        t=j*2.399;rad=random.uniform(.7,1.9);cx=x+math.cos(t)*rad;cz=z+math.sin(t)*rad;cy=ht*.72+random.uniform(-.65,.85)
+        branch(group,(x,ht*random.uniform(.32,.54),z),(cx,cy,cz),.08,.015,8)
+        for k in range(118):
+            theta=random.uniform(0,math.tau);u=random.uniform(-1,1);rho=random.random()**.34;rr=math.sqrt(1-u*u)*rho
+            center=(cx+math.cos(theta)*rr*1.10,cy+u*rho*.87,cz+math.sin(theta)*rr*1.10)
+            leaf(group,center,random.uniform(.085,.18),random.choice(foliage))
+# Metal street lighting, crossing signs, bollards.
+pole_index=0
+for s in [-1,1]:
+    for z in [-39,-20,9,30,44]:
+        x=s*5.75
+        pole_group='StreetPole'+str(pole_index);pole_index+=1
+        cyl(pole_group,steel,x,2.55,z,.075,5.1,12)
+        box(pole_group,steel,x-s*.60,5.02,z,1.35,.11,.12)
+        box(pole_group,black,x-s*1.25,4.99,z,.52,.16,.32)
+        box(pole_group,light,x-s*1.25,4.89,z,.43,.045,.25)
+for s,z in [(-1,2.8),(1,-9.6)]:
+    x=s*5.6;cyl('Traffic signs',steel,x,1.4,z,.055,2.8,12)
+    box('Traffic signs',black,x,2.40,z,.62,.62,.06)
+    face_panel('Traffic signs',cross_sign,x,2.40,z+.039,.56,.56,1)
+    face_panel('Traffic signs',cross_sign,x,2.40,z-.039,.56,.56,-1)
+for x,z in [(16,33),(-15,33),(17,-22),(-17,-22)]:
+    for s in [-1,1]:
+        box('Benches',steel,x+s*.8,.30,z,.09,.52,.48)
+    for j in range(4):box('Benches',bark,x,.60,z-.26+j*.17,1.9,.095,.14)
+    for j in range(3):box('Benches',bark,x,.75+j*.15,z+.39,1.9,.11,.09)
+# Collision shapes are independent of the detailed visual models.
+car_positions=[(9.4,32),(-9.4,26),(9.4,18),(-9.4,12),(9.4,-1),(-9.4,39)]
+for x,z in car_positions:colliders.append((x,.68,z,2.05,1.36,4.55))
+# Separate glass fragments and road dust for each playable vehicle.
+glassChip=mat('Broken safety glass',(.22,.32,.35),.36,.18)
+dust=mat('Road dust',(.20,.17,.12),.95)
+for k,(cx,cz) in enumerate([(9.4,32),(-9.4,26),(9.4,18),(-9.4,12),(9.4,-1),(-9.4,39)]):
+    for side in (-1,1):
+        for j in range(13):
+            zz=cz-1.10+j*.17;xx=cx+side*.785
+            tri('CarShards'+str(k),glassChip,[(xx,.875,zz),(xx,.875,zz+.12),(xx-side*.025,.90+random.random()*.09,zz+.06)])
+        for j in range(22):
+            zz=cz+random.uniform(-1.6,1.6);yy=random.uniform(.38,.57);xx=cx+side*.946
+            quad('CarDust'+str(k),dust,(xx,yy,zz),(xx,yy+.018,zz+.04),(xx,yy+.023,zz+.15),(xx,yy,zz+.12))
+# Russian Lukoil-style filling station.
+concrete=mat('Station concrete',(.34,.35,.33),.83,texture=grains((145,143,134),'concrete'))
+stationGreen=mat('Lukoil red fascia',(.72,.025,.045),.42,.15)
+stationSign=sign('ЛУКОЙЛ',(177,18,35))
+box('FillingStation',concrete,47,.025,-11,20,.10,16,2)
+box('FillingStation',asphalt,26,.012,-22,42,.065,5,4)
+for xx in (39,55):
+    for zz in (-17,-5):
+        box('FillingStation',white,xx,1.65,zz,.24,3.3,.24,solid=True)
+box('FillingStation',white,47,3.45,-11,17,.28,13)
+box('FillingStation',stationGreen,47,3.65,-11,17.2,.30,13.2)
+face_panel('FillingStation',stationSign,47,3.59,-4.375,3.2,.34,1)
+for i,xx in enumerate((43.5,50.5)):
+    box('FillingStation',curb,xx,.13,-11,1.0,.12,1.8)
+    box('FillingStation',white,xx,.93,-11,.72,1.55,.62,solid=True)
+    box('FillingStation',black,xx,1.28,-10.68,.51,.31,.035)
+    box('FillingStation',stationGreen,xx,.70,-10.68,.66,.29,.035)
+    box('FillingStation',rubber,xx+.43,.92,-11,.055,.9,.07)
+    face_panel('FillingStation',sign(str(i+1),(177,18,35)),xx,1.55,-10.66,.35,.25,1)
+box('FillingStation',white,37,2.0,-4,.85,4,.32)
+box('FillingStation',stationGreen,37,3.75,-4,.9,.5,.36)
+face_panel('FillingStation',stationSign,37,3.75,-3.80,.8,.34,1)
+for i,label in enumerate(('АИ-92','АИ-95','ДТ')):
+    face_panel('FillingStation',sign(label,(30,33,36)),37,3.1-i*.48,-3.82,.76,.35,1)
+# Walk-in shop entrance; interior is streamed as a separate room.
+box('FuelShopExterior',white,47,1.65,-20.8,9,3.3,4,2,True)
+box('FuelShopExterior',stationGreen,47,3.4,-20.8,9.2,.35,4.2)
+face_panel('FuelShopExterior',stationSign,47,2.95,-18.76,3,.4,1)
+box('FuelShopExterior',black,47,1.1,-18.74,1.6,2.2,.06)
+for xx in (44.4,49.6):
+    box('FuelShopExterior',black,xx,1.55,-18.74,2.8,1.7,.05)
+box('FillingStation',asphalt,36,.012,-16,5,.065,12,4)
+# Wet patches are only visible during rain.
+wet=mat('Wet asphalt patches',(.075,.085,.09),.13,.30)
+for xx,zz,ww,dd in [(-2,-24,2.1,3.5),(2,-5,1.8,2.5),(-2,12,2.2,4),(2,25,2.6,3),(-1,37,2,2),(14,-14,3,2),(-17,-14,3,2)]:
+    quad('WetPatches',wet,(xx-ww/2,.055,zz-dd/2),(xx-ww/2,.055,zz+dd/2),(xx+ww/2,.055,zz+dd/2),(xx+ww/2,.055,zz-dd/2),norm=(0,1,0))
+# Reusable footprints are initially below ground.
+for i in range(20):
+    name='Footprint'+str(i)
+    box(name,shoe,0,0,0,.105,.004,.26)
+# Thin irregular snow banks along the pavement, shown during snowfall.
+snow=mat('Packed snow',(.76,.80,.81),.94,texture=grains((215,223,225),'concrete'))
+for side in (-1,1):
+    for zz in range(-43,44,5):
+        if abs(zz+14)<7:continue
+        xx=side*7.15
+        pts=[]
+        for k in range(10):
+            ang=2*math.pi*k/10
+            pts.append((xx+math.cos(ang)*random.uniform(.32,.68),.16,zz+math.sin(ang)*random.uniform(1.7,2.4)))
+        for k in range(10):tri('SnowBanks',snow,[(xx,.20,zz),pts[(k+1)%10],pts[k]],normal=(0,1,0))
+# Parked traffic police vehicle, original generic livery.
+colliders.append((-9.4,.68,6,2.05,1.36,4.55))
+police_blue=mat('Police blue stripe',(.025,.12,.55),.32)
+police_mark=sign('ДПС',(235,235,230),(15,45,130))
+for side in (-1,1):
+    box('PoliceLivery',police_blue,-9.4+side*1.025,.80,6,.026,.11,2.25)
+box('PoliceLivery',black,-9.4,1.49,6,1.12,.07,.29)
+bar_red=mat('Red lightbar lens',(.36,.012,.02),.22)
+bar_blue=mat('Blue lightbar lens',(.012,.035,.40),.22)
+led_red=mat('Red LED strobe',(1,.015,.025),.24,emissive=(5,.025,.04))
+led_blue=mat('Blue LED strobe',(.025,.16,1),.24,emissive=(.04,.35,5))
+for side,lens,led,name in [(-1,bar_red,led_red,'BeaconRedMesh'),(1,bar_blue,led_blue,'BeaconBlueMesh')]:
+    bx=-9.4+side*.28
+    box('PoliceLivery',lens,bx,1.58,6,.53,.13,.28)
+    for k in range(5):
+        for zz in (-.146,.146):
+            box(name,led,bx+(k-2)*.095,1.58,6+zz,.073,.075,.014)
+    box(name,led,bx+side*.269,1.58,6,.014,.075,.20)
+box('PoliceLivery',white,-9.4,1.58,6,.045,.13,.28)
+face_panel('PoliceLivery',police_mark,-9.4,.74,8.27,.55,.18,1)
+# Neighboring quarter, connected to the existing main road.
+box('NewQuarter',asphalt,0,.01,51,140,.06,8,4)
+for side in (-1,1):
+    box('NewQuarter',pavement,side*6.2,.055,59,2.4,.15,22,1.3,solid=True)
+    box('NewQuarter',curb,side*5.1,.08,59,.18,.18,22,solid=True)
+for k,(xx,zz,ww,dd,ff) in enumerate([(-27,62,22,10,4),(27,62,22,10,5),(-60,23,12,22,4),(60,23,12,22,4)]):
+    building('NewBlock'+str(k),xx,zz,ww,dd,ff,k%2)
+for xx in range(-65,66,7):
+    if abs(xx)>6:box('NewQuarter',white,xx,.049,51,3.5,.008,.10)
+for xx in (-44,-12,12,44):
+    pole_group='StreetPole'+str(pole_index);pole_index+=1
+    cyl(pole_group,steel,xx,2.6,55,.07,5.2)
+    box(pole_group,light,xx,5.1,55,.5,.1,.3)
+corner_sign=sign('МАГАЗИН',(45,75,60))
+face_panel('NewQuarter',corner_sign,-25,2.8,56.94,4,.65,-1)
+# Workshop fronts face the approach from the cross street at z=51.
+garagePaint=mat('Garage enamel',(.14,.28,.24),.55,.28)
+box('GarageYard',asphalt,30,.02,43,32,.08,12,3)
+for idx,xx in enumerate((16,23,30,37,44)):
+    group='GarageRow'
+    for side in (-1,1):
+        box(group,basewall,xx+side*3.35,1.65,38,.22,3.3,8,2,True)
+    box(group,basewall,xx,1.65,34,6.8,3.3,.25,2,True)
+    box(group,roof,xx,3.4,38,7,.2,8.4)
+    door='WorkshopGate' if xx==30 else group
+    box(door,garagePaint,xx,1.52,42,6.42,3.04,.16,2,True)
+    for yy in (.43,.95,1.47,1.99,2.51):
+        box(door,steel,xx,yy,42.09,6.36,.025,.02)
+face_panel('GarageRow',sign('АВТОСЕРВИС',(42,79,61)),30,3.18,42.13,3.2,.38,1)
+# Workshop equipment kept along walls, leaving the central vehicle bay clear.
+workBlue=mat('Workshop blue steel',(.045,.15,.25),.55,.55)
+workRed=mat('Tool cabinet red',(.48,.045,.035),.48,.5)
+workRubber=mat('Workshop tire rubber',(.035,.035,.038),.95)
+workWood=mat('Workbench wood',(.32,.23,.14),.88)
+workOil=mat('Oil container',(.72,.48,.06),.72)
+group='GarageRow'
+box(group,workWood,32.55,.88,35.7,1.05,.14,2.4,1,True)
+for zz in (34.75,36.65):
+    for xx in (32.15,32.95):box(group,steel,xx,.42,zz,.09,.84,.09)
+box(group,workBlue,32.98,1.48,35.7,.09,1.0,2.4)
+for zz in (34.95,35.3,35.65,36,36.35):
+    box(group,steel,32.91,1.48,zz,.07,.38,.045)
+    box(group,steel,32.88,1.65,zz,.09,.08,.15)
+box(group,workRed,27.15,.55,35.1,.72,1.1,1.05,1,True)
+for yy in (.25,.46,.67,.88):
+    box(group,steel,27.53,yy,35.1,.04,.045,.65)
+for yy in (.35,.95,1.55,2.15):
+    box(group,workBlue,27.05,yy,37.25,.65,.08,2.0)
+    for zz in (36.65,37.25,37.85):
+        box(group,workOil,27.05,yy+.19,zz,.32,.30,.34)
+        box(group,steel,27.05,yy+.36,zz,.12,.06,.12)
+for zz in (36.3,38.2):
+    for yy in (.16,.46,.76):
+        cyl(group,workRubber,32.8,yy,zz,.38,.28)
+        cyl(group,steel,32.8,yy+.145,zz,.19,.015)
+box(group,workRed,27.35,.24,39.7,.7,.25,1.1)
+box(group,steel,27.35,.42,39.7,.48,.12,.55)
+box(group,light,30,3.22,35.4,2.2,.07,.20)
+box(group,light,30,3.22,40.0,2.2,.07,.20)
+box('GarageRow',light,30,3.25,38,1.7,.08,.28)
+building('DistrictStation',-46,61,13,9,2,0)
+face_panel('DistrictStation',sign('ПОЛИЦИЯ',(28,61,110)),-46,3.0,56.42,4.4,.58,-1)
+# Restricted police motor pool adjacent to the station.
+box('PoliceYard',asphalt,-61,.025,61,15,.10,14)
+for xx in (-68.5,-53.5):
+    box('PoliceYard',steel,xx,1.25,61,.16,2.5,14,solid=True)
+box('PoliceYard',steel,-61,1.25,68,15,2.5,.16,solid=True)
+for xx in (-66,-56):
+    box('PoliceYard',steel,xx,1.25,54,5,2.5,.16,solid=True)
+# Welded steel fence with three barbed-wire strands and visible barbs.
+for xx in (-68.5,-53.5):
+    for zz in range(54,69):
+        box('PoliceYard',steel,xx,2.25,zz,.07,.45,.07)
+    for yy in (2.18,2.34,2.50):
+        box('PoliceYard',steel,xx,yy,61,.025,.025,14)
+        for k in range(56):
+            zz=54+k*.25
+            box('PoliceYard',steel,xx,yy,zz,.13,.025,.035)
+            box('PoliceYard',steel,xx,yy,zz,.025,.12,.035)
+for zz,center,length in ((68,-61,15),(54,-66,5),(54,-56,5)):
+    for k in range(int(length)+1):
+        xx=center-length/2+k
+        box('PoliceYard',steel,xx,2.25,zz,.07,.45,.07)
+    for yy in (2.18,2.34,2.50):
+        box('PoliceYard',steel,center,yy,zz,length,.025,.025)
+        for k in range(int(length*4)):
+            xx=center-length/2+k*.25
+            box('PoliceYard',steel,xx,yy,zz,.035,.025,.13)
+            box('PoliceYard',steel,xx,yy,zz,.035,.12,.025)
+box('PoliceYard',concrete,-64.8,.12,55.8,2.1,.24,2.5)
+box('PoliceYard',concrete,-64.8,1.15,57,2.1,2.3,.16,solid=True)
+box('PoliceYard',steel,-65.8,1.15,55.8,.15,2.3,2.5,solid=True)
+box('PoliceYard',steel,-64.8,2.4,55.8,2.4,.18,2.8)
+box('PoliceYard',concrete,-63.5,.55,54,.35,1.1,.35,solid=True)
+box('PoliceYardBarrier',white,-61,1.05,54,4.7,.13,.16,solid=True)
+for xx in (-62.8,-61.6,-60.4,-59.2):
+    box('PoliceYardBarrier',stationGreen,xx,1.05,54,.48,.14,.17)
+for xx in (-64,-58):
+    for dx in (-1.35,1.35):
+        box('PoliceYard',white,xx+dx,.09,64,.08,.015,5.6)
+    box('PoliceYard',white,xx,.09,66.8,2.7,.015,.08)
+    colliders.append((xx,.35,64,1.9,.7,4.3))
+# Separate playable interiors, accessed through entrance interactions.
+interiorwall=mat('Interior plaster',(.68,.66,.59),.95)
+woodfloor=mat('Apartment floor',(.36,.23,.13),.85,texture=grains((169,137,96),'concrete'))
+sofa=mat('Sofa fabric',(.16,.23,.24),.98)
+for idx in range(1,7):
+    xx=90+idx*20;group='Interior'+str(idx)
+    box(group,woodfloor if idx==2 else pavement,xx,-.10,0,10,.20,10,1)
+    for sx in (-1,1):
+        if idx==5 and sx==-1:
+            box(group,interiorwall,185,1.7,-2.75,.2,3.4,4.5,2,True)
+        else:box(group,interiorwall,xx+sx*5,1.7,0,.2,3.4,10,2,True)
+    for zz in (-5,5):box(group,interiorwall,xx,1.7,zz,10,3.4,.2,2,True)
+    box(group,white,xx,3.4,0,10,.15,10,2)
+    if idx!=5:box(group,bark,xx,1.1,4.87,1.1,2.2,.08)
+    box(group,light,xx,3.27,0,1.4,.05,.6)
+    if idx==1:
+        for zz in (-3,-1,1):box(group,curb,xx-3,.12+(1-zz)*.11,zz,2,.24,1)
+        face_panel(group,sign('КВАРТИРА 8',(70,65,57)),xx,2,-4.88,2,.3,1)
+        for zz in range(-3,4,2):
+            box(group,steel,xx+4.8,1.3,zz,.08,.75,.85)
+    elif idx==2:
+        box(group,bark,xx-2,.3,-2,2.6,.6,3)
+        box(group,white,xx-2,.67,-2,2.5,.16,2.9)
+        box(group,sofa,xx+2,.5,1,2.5,1,1)
+        box(group,bark,xx+2,.42,-1,1.8,.1,.9)
+        box(group,black,xx+4.8,1.3,0,.12,1,1.6)
+        for i in range(4):box(group,white,xx-3+i*.8,.5,-4.4,.75,1,1)
+        face_panel(group,sign('СОХРАНЕНИЕ',(49,70,55)),xx,2,-4.87,2.7,.4,1)
+    elif idx==6:
+        face_panel(group,stationSign,xx,2.6,-4.87,3,.5,1)
+        box(group,stationGreen,xx,.55,-2.8,5,1.1,.85,solid=True)
+        for dx in (-1.5,1.5):
+            box(group,black,xx+dx,1.25,-2.8,.4,.3,.3)
+        for dx in (-3.5,3.5):
+            for yy in (.35,.85,1.35,1.85):
+                box(group,white,xx+dx,yy,0,.65,.08,4)
+                for j in range(7):
+                    box(group,stationGreen if j%2 else concrete,xx+dx,yy+.15,-1.7+j*.55,.23,.22,.28)
+        face_panel(group,sign('КАССА',(177,18,35)),xx,2.1,-2.34,2,.3,1)
+    elif idx==5:
+        ceilingLED=mat('Police station LED diffuser',(1,.97,.91),.38,emissive=(2.4,2.25,2.0))
+        for lx in (-2.5,2.5):
+            for lz in (-3,1.5,3.8):
+                box(group,white,xx+lx,3.18,lz,1.35,.10,.46)
+                box(group,ceilingLED,xx+lx,3.11,lz,1.24,.055,.38)
+        for i in range(-19,20):
+            dx=i*.25
+            moving=abs(dx)<1.15
+            box('CellGate' if moving else group,steel,xx+dx,1.55,0,.045,3.1,.07)
+        for yy in (.28,1.6,2.9):
+            box('CellGate',steel,xx,yy,0,2.25,.06,.10)
+        box(group,woodfloor,xx-2,.46,-3,2.4,.24,.68)
+        for dx in (-2.9,-1.1):
+            box(group,steel,xx+dx,.20,-3,.07,.40,.55)
+        bulb=mat('Warm custody bulb',(1,.72,.24),.32,emissive=(2.8,1.5,.35))
+        cyl(group,black,xx,2.85,-2,.018,.60)
+        cyl(group,steel,xx,2.53,-2,.055,.10)
+        cyl(group,bulb,xx,2.43,-2,.075,.13)
+        # Open service window: the uniformed officer is visible behind the counter.
+        box(group,interiorwall,xx,.55,3.75,3.3,1.1,.18,solid=True)
+        box(group,woodfloor,xx,1.12,3.65,3.5,.12,.55,solid=True)
+        for side in (-1,1):
+            box(group,interiorwall,xx+side*1.6,2.2,3.75,.18,2.2,.18,solid=True)
+            box(group,steel,xx+side*1.49,1.85,3.65,.06,1.4,.08)
+        box(group,interiorwall,xx,2.9,3.75,3.3,.8,.18,solid=True)
+        box(group,steel,xx,2.52,3.65,3,.06,.08)
+        # Full-width secure partition, with a locked staff-only steel door.
+        box(group,interiorwall,xx-3.3,1.7,3.75,3.4,3.4,.20,solid=True)
+        box(group,interiorwall,xx+2.35,1.7,3.75,1.4,3.4,.20,solid=True)
+        box(group,interiorwall,xx+4.65,1.7,3.75,.7,3.4,.20,solid=True)
+        box(group,interiorwall,xx+3.75,2.85,3.75,1.4,1.1,.20,solid=True)
+        box('StaffDoor',steel,xx+3.75,1.1,3.75,1.4,2.2,.16)
+        box(group,black,xx+2.94,1.35,3.59,.18,.26,.08)
+        box(group,light,xx+2.94,1.43,3.54,.08,.035,.02)
+        face_panel(group,sign('СЛУЖЕБНЫЙ ВХОД',(47,57,65)),xx+3.75,2.5,3.61,1.35,.24,-1)
+        # Public exit and collectible litter in the accessible lobby.
+        box(group,bark,xx+4.86,1.1,1.6,.12,2.2,1.25)
+        box(group,steel,xx+4.75,1.05,1.22,.10,.08,.18)
+        face_panel(group,sign('ВЫХОД',(38,92,55)),xx+4.5,2.55,1.6,.7,.25,-1)
+        for i in range(10):
+            tx=186.6+(i%5)*1.5;tz=1.0 if i<5 else 2.15
+            box('Trash'+str(i),white if i%2 else stationGreen,tx,.065,tz,.22,.13,.16)
+        # Desk and chair behind the open reception window.
+        box(group,woodfloor,xx,.82,4.02,2.7,.12,.43)
+        box(group,steel,xx,.46,4.55,.48,.10,.45)
+        box(group,sofa,xx,.79,4.79,.48,.65,.10)
+        for dx in (-.19,.19):
+            for dz in (4.39,4.70):box(group,steel,xx+dx,.22,dz,.045,.44,.045)
+        box(group,black,xx-.83,1.37,4.02,.52,.36,.10)
+        box(group,steel,xx-.83,1.14,4.02,.13,.15,.13)
+        box(group,black,xx-.83,.91,3.93,.48,.035,.17)
+        box(group,white,xx+.70,.91,4.02,.38,.045,.27)
+        box(group,black,xx+1.05,.94,4.03,.22,.10,.20)
+        # Dropped chief's key ring beside waiting chairs.
+        for k in range(12):
+            a=k*math.pi/6
+            box('ChiefKeys',steel,185.65+.045*math.cos(a),.045,2.55+.045*math.sin(a),.025,.018,.025)
+        for k in range(3):
+            box('ChiefKeys',steel,185.69+k*.035,.035,2.49,.024,.018,.10)
+        box('ChiefKeys',black,185.59,.04,2.48,.065,.025,.095)
+        box('ChiefKeys',police_blue,185.59,.055,2.48,.035,.008,.055)
+        # Staff locker room adjoining public waiting area.
+        box('LockerRoom',interiorwall,182.5,-.10,2.1,5,.20,5,solid=True)
+        for zz in (-.4,4.6):
+            box('LockerRoom',interiorwall,182.5,1.7,zz,5,3.4,.2,solid=True)
+        box('LockerRoom',interiorwall,180,1.7,2.1,.2,3.4,5,solid=True)
+        box('LockerRoom',interiorwall,182.5,3.4,2.1,5,.2,5)
+        box('LockerDoor',steel,185,1.1,2.1,.12,2.2,1.5)
+        for zz,depth in ((.475,1.75),(3.725,1.75)):
+            box('LockerRoom',interiorwall,185,1.7,zz,.2,3.4,depth,solid=True)
+        box('LockerRoom',interiorwall,185,2.8,2.1,.2,1.2,1.5,solid=True)
+        box('LockerRoom',black,185.08,1.35,1.43,.08,.20,.12)
+        box('LockerRoom',light,185.13,1.4,1.43,.02,.04,.05)
+        for zz in (.2,1.2,2.2,3.2):
+            box('LockerRoom',steel,180.6,1.05,zz,.8,2.1,.85,solid=True)
+            box('LockerRoom',black,181.02,1.1,zz,.04,.12,.08)
+        box('LockerRoom',woodfloor,182.5,.48,3.6,2.4,.14,.6,solid=True)
+        # Folded traffic police clothing on the existing locker-room bench.
+        uniformCloth=mat('Folded DPS dark navy textile',(.035,.052,.085),.94)
+        uniformFold=mat('DPS textile folds',(.023,.034,.057),.96)
+        uniformSeam=mat('DPS textile stitching',(.075,.09,.13),.92)
+        uniformReflect=mat('DPS reflective silver trim',(.52,.57,.60),.52)
+        uniformRed=mat('DPS red piping',(.40,.025,.035),.83)
+        u='InspectorUniform'
+        box(u,uniformCloth,182.5,.582,3.6,.46,.064,.35)
+        box(u,uniformFold,182.5,.615,3.6,.43,.018,.32)
+        box(u,uniformCloth,182.5,.65,3.59,.43,.066,.32)
+        for side in (-1,1):
+            box(u,uniformCloth,182.5+side*.155,.688,3.59,.105,.035,.28)
+            box(u,uniformSeam,182.5+side*.20,.691,3.59,.008,.009,.27)
+            box(u,uniformReflect,182.5+side*.155,.708,3.67,.105,.006,.035)
+            box(u,uniformRed,182.5+side*.15,.709,3.47,.10,.006,.014)
+            box(u,uniformFold,182.5+side*.07,.687,3.56,.095,.009,.075)
+            box(u,uniformSeam,182.5+side*.07,.694,3.525,.095,.006,.009)
+        box(u,uniformFold,182.5,.691,3.59,.012,.014,.28)
+        for z in (3.49,3.55,3.61,3.67):
+            box(u,steel,182.5,.701,z,.014,.007,.012)
+        tri(u,uniformCloth,[(182.39,.708,3.45),(182.49,.708,3.45),(182.45,.708,3.54)],normal=(0,1,0))
+        tri(u,uniformCloth,[(182.61,.708,3.45),(182.51,.708,3.45),(182.55,.708,3.54)],normal=(0,1,0))
+        box(u,uniformReflect,182.57,.700,3.56,.052,.006,.021)
+        box(u,uniformRed,182.43,.700,3.56,.047,.006,.024)
+        # Folded trousers beneath jacket, with side piping and visible fabric layers.
+        for side in (-1,1):
+            box(u,uniformRed,182.5+side*.222,.588,3.6,.005,.012,.31)
+            for z in (3.45,3.75):
+                box(u,uniformSeam,182.5,.607,z,.42,.008,.006)
+        box('LockerRoom',ceilingLED,182.5,3.25,2.1,1.3,.08,.5)
+        # Public waiting area and Russian police information boards.
+        for dx in (-3.8,-2.9):
+            box(group,sofa,xx+dx,.48,2.9,.78,.13,.55,solid=True)
+            box(group,sofa,xx+dx,.84,3.16,.78,.65,.10)
+            for sx in (-.3,.3):box(group,steel,xx+dx+sx,.22,2.9,.05,.44,.45)
+        face_panel(group,sign('ИНФОРМАЦИЯ ДЛЯ ГРАЖДАН',(35,60,95)),xx-3.25,2.05,3.60,2.8,.42,-1)
+        for dx in (-4.1,-3.25,-2.4):
+            box(group,white,xx+dx,1.53,3.60,.67,.55,.035)
+            for yy in (1.38,1.48,1.58,1.68):box(group,black,xx+dx,yy,3.575,.48,.012,.008)
+        for yy,col in ((2.65,(.88,.88,.88)),(2.51,(.06,.20,.63)),(2.37,(.70,.045,.05))):
+            box(group,mat('Flag stripe '+str(yy),col),xx-3.25,yy,3.59,.75,.14,.025)
+        face_panel(group,sign('ВЫХОД',(35,90,55)),xx+4.85,2.2,1.6,.8,.25,-1)
+        box(group,light,xx,3.26,2.2,2.0,.06,.36)
+        box(group,light,xx,3.26,4.4,2.0,.06,.28)
+        # Fine station furnishings, kept against existing walls and furniture.
+        trim=mat('Police interior grey blue trim',(.19,.25,.30),.78)
+        paper=mat('Police paperwork ivory',(.82,.81,.74),.92)
+        screen=mat('Duty computer display',(.045,.09,.13),.42,emissive=(.12,.22,.30))
+        box(group,screen,xx-.83,1.37,3.963,.47,.30,.012)
+        for k in range(5):
+            box(group,white,xx-.83,1.47-k*.045,3.955,.32,.009,.006)
+        for row in range(4):
+            for col in range(11):
+                box(group,trim,xx-1.04+col*.039,.932,3.87+row*.036,.031,.009,.025)
+        for k in range(4):
+            box(group,paper,xx+.70,.94+k*.008,4.02,.36,.006,.25)
+        box(group,black,xx+1.05,1.015,4.03,.19,.05,.065)
+        for row in range(3):
+            for col in range(3):
+                box(group,trim,xx+.99+col*.05,.995,3.98+row*.045,.026,.008,.024)
+        box(group,steel,xx+.20,.55,4.02,.045,.50,.32)
+        box(group,steel,xx-1.15,.42,4.02,.055,.78,.32)
+        # Reception window frame, service notices and protective counter edging.
+        box(group,trim,xx,1.19,3.39,3.45,.045,.045)
+        face_panel(group,sign('ПРИЁМ ГРАЖДАН',(38,60,82)),xx,1.0,3.645,1.25,.22,-1)
+        face_panel(group,sign('ДЕЖУРНЫЙ',(38,60,82)),xx+.92,1.35,3.64,.65,.16,-1)
+        face_panel(group,sign('112  •  102',(38,60,82)),xx-3.25,1.10,3.57,1.5,.20,-1)
+        for dx in (-3.8,-2.9):
+            for side in (-1,1):
+                box(group,steel,xx+dx+side*.36,.68,2.9,.035,.28,.035)
+                box(group,black,xx+dx+side*.36,.82,2.9,.065,.045,.37)
+        # Wall clock, signs and low-profile fixtures.
+        box(group,black,xx+1.05,2.98,3.62,.34,.34,.055)
+        box(group,white,xx+1.05,2.98,3.585,.29,.29,.015)
+        box(group,black,xx+1.05,3.025,3.57,.013,.10,.009)
+        box(group,black,xx+1.09,2.98,3.57,.09,.012,.009)
+        face_panel(group,sign('КАМЕРА',(55,63,70)),xx,2.55,.085,1.0,.22,1)
+        for dx in (-2.9,-1.1):
+            box(group,trim,xx+dx,.61,-3,.10,.10,.62)
+        # Locker doors: vents, hinges, handles and numbering.
+        for n,zz in enumerate((.2,1.2,2.2,3.2)):
+            box('LockerRoom',trim,181.012,1.05,zz,.025,1.98,.77)
+            for yy in (1.72,1.78,1.84,.26,.32,.38):
+                box('LockerRoom',black,181.03,yy,zz,.014,.017,.32)
+            for yy in (.35,1.7):
+                box('LockerRoom',steel,181.04,yy,zz-.35,.055,.12,.045)
+            box('LockerRoom',steel,181.055,1.10,zz+.25,.055,.16,.045)
+            box('LockerRoom',paper,181.04,1.50,zz,.012,.12,.16)
+        for bx in (181.5,183.5):
+            for bz in (3.38,3.82):
+                box('LockerRoom',steel,bx,.24,bz,.055,.45,.055)
+        for bx in (181.4,182.0,182.6,183.2):
+            box('LockerRoom',steel,bx,1.75,4.46,.045,.12,.13)
+        box('LockerRoom',trim,182.3,1.95,4.47,2.4,.07,.17)
+        # Partition collision is provided by individual solid wall segments.
+        box(group,steel,xx+3.7,.45,-3.8,.65,.9,.65)
+        for yy in (.12,.24,.36):
+            box(group,steel,xx-4.7,yy,-2,.08,.04,4.5)
+        face_panel(group,sign('ДЕЖУРНАЯ ЧАСТЬ',(35,60,95)),xx,2.9,3.63,3,.42,-1)
+    else:
+        for dx in (-3,3):
+            box(group,steel,xx+dx,1,-1,1,2,5,1,True)
+            for yy in (.4,1,1.6):
+                box(group,white,xx+dx,yy,-1,1.15,.06,5)
+                for zz in range(-3,2):
+                    box(group,white,xx+dx,yy+.15,zz,.48,.28,.45)
+        box(group,bark,xx,1,-3,2.5,1.3,1,1,True)
+        face_panel(group,sign('ПОКУПКИ',(45,73,54)),xx,2,-4.88,2.4,.4,1)
+# Emissive light surfaces follow each driven car.
+front_on=mat('Lit headlamp',(.9,.95,1),.18,emissive=(5,5,4))
+brake_on=mat('Lit brake lamp',(.85,.002,.001),.2,emissive=(1.35,.002,.001))
+tail_on=mat('Lit running tail lamp',(.48,.003,.002),.3,emissive=(.22,.001,.001))
+for k,(xx,zz) in enumerate(car_positions):
+    for side in (-1,1):
+        box('HeadlampGlow'+str(k),front_on,xx+side*.62,.70,zz-2.27,.42,.13,.025)
+        box('BrakeGlow'+str(k),brake_on,xx+side*.69,.92,zz+2.25,.32,.11,.025)
+        box('TailGlow'+str(k),tail_on,xx+side*.69,.92,zz+2.25,.32,.11,.025)
+gunmetal=mat('Weapon steel',(.045,.05,.055),.35,.8)
+for label,length in [('Pistol',.27),('Rifle',.72)]:
+    box(label,gunmetal,0,0,-length*.5,.045,.06,length)
+    box(label,black,0,-.08,-length*.35,.04,.14,.065)
+    box(label,steel,0,.038,-length*.45,.032,.016,.06)
+    for zz in (.10,.19,.27,.35,.43,.51,.59):
+        if zz<length:box(label,rubber,0,.002,-zz,.052,.054,.013)
+    box(label,black,0,.052,-length+.034,.014,.026,.015)
+    box(label,steel,0,-.055,-length*.5,.014,.013,.070)
+    # Visual-only machined details, separate finishes and textured grip.
+    cyl(label,gunmetal,0,.005,-length+.012,.018,.075,20,'z')
+    cyl(label,black,0,.005,-length-.025,.013,.012,20,'z')
+    for side in (-1,1):
+        box(label,steel,side*.024,.014,-length*.48,.004,.012,length*.42)
+        for k in range(6):
+            box(label,black,side*.025,.016,-.035-k*.009,.005,.033,.004)
+        for k in range(5):
+            box(label,rubber,side*.023,-.045-k*.018,-length*.35,.006,.007,.048)
+    box(label,black,0,.045,-.045,.038,.019,.027)
+    box(label,steel,0,-.045,-length*.55,.039,.012,.075)
+    if label=='Rifle':
+        for k in range(10):
+            box(label,gunmetal,0,.043,-.19-k*.038,.057,.012,.018)
+        box(label,black,0,-.16,-.30,.058,.018,.10)
+    if label=='Rifle':
+        box(label,bark,0,-.01,.10,.06,.12,.25)
+        box(label,black,0,-.075,-.30,.055,.16,.09)
+# The player and inspector use textured static human meshes from the bundled CC0 library.
+def node(name,mesh=None,translation=None,children=None,scene=False):
+    v={'name':name}
+    if mesh is not None:v['mesh']=mesh
+    if translation:v['translation']=translation
+    if children:v['children']=children
+    g['nodes'].append(v);idx=len(g['nodes'])-1
+    if scene:g['scenes'][0]['nodes'].append(idx)
+    return idx
+def mesh(name,gm):
+    prim=[]
+    for material,(p,n,u,idx) in gm.items():
+        mins=[min(p[i::3]) for i in range(3)];maxs=[max(p[i::3]) for i in range(3)]
+        ac=accessor(array.array('f',p).tobytes(),'VEC3',len(p)//3,5126,34962,(mins,maxs))
+        no=accessor(array.array('f',n).tobytes(),'VEC3',len(n)//3,5126,34962)
+        uv=accessor(array.array('f',u).tobytes(),'VEC2',len(u)//2,5126,34962)
+        ix=accessor(array.array('I',idx).tobytes(),'SCALAR',len(idx),5125,34963)
+        prim.append({'attributes':{'POSITION':ac,'NORMAL':no,'TEXCOORD_0':uv},'indices':ix,'material':material,'mode':4})
+    g['meshes'].append({'name':name,'primitives':prim});return len(g['meshes'])-1
+for name,gm in groups.items():
+    if name not in ('PoliceLivery','BeaconRedMesh','BeaconBlueMesh'):node(name,mesh(name,gm),scene=True)
+from import_models import ModelLibrary
+models=ModelLibrary(g,blob,base/'tools/assets')
+colors=[(.30,.34,.38),(.055,.085,.14),(.09,.10,.11),(.34,.055,.035),(.63,.64,.60),(.14,.24,.18)]
+for k,(x,z) in enumerate(car_positions):
+    pg='NumberPlate'+str(k)
+    pm=sign(['А 642 МР 77','В 381 КТ 77','Е 917 ОХ 50','К 205 АС 77','М 734 ТУ 90','Р 568 ВН 50'][k],(235,235,230),(20,23,25))
+    face_panel(pg,pm,x,.49,z-2.29,.52,.115,-1)
+    face_panel(pg,pm,x,.49,z+2.29,.52,.115,1)
+    models.instance('sedan','CarFallback'+str(k),(x,0,z),rotation=(0,1,0,0),scale=(.975,1,.93),
+                    paint=colors[k],glass_label='CarFallback'+str(k)+'Glass',extra=[node(pg,mesh(pg,groups[pg]))])
+livery=node('PoliceLivery',mesh('PoliceLivery',groups['PoliceLivery']))
+models.instance('sedan','PoliceCar',(-9.4,0,6),rotation=(0,1,0,0),scale=(.975,1,.93),
+                paint=(.72,.74,.72),extra=[livery,
+                    node('BeaconRedMesh',mesh('BeaconRedMesh',groups['BeaconRedMesh'])),
+                    node('BeaconBlueMesh',mesh('BeaconBlueMesh',groups['BeaconBlueMesh']))])
+models.instance('player-cycle','PlayerRoot')
+# Keep the baked gait, tailor the clothes per character using vertex height.
+outfits=[((.57,.14,.08),(.12,.12,.15)),((.12,.34,.50),(.23,.18,.12)),
+        ((.40,.33,.15),(.10,.17,.22)),((.37,.14,.31),(.28,.26,.23)),
+        ((.08,.27,.21),(.13,.16,.17))]
+def array_values(index,fmt):
+    ac=g['accessors'][index];view=g['bufferViews'][ac['bufferView']]
+    offset=view.get('byteOffset',0)+ac.get('byteOffset',0)
+    stride=view.get('byteStride',struct.calcsize(fmt))
+    return [struct.unpack_from(fmt,blob,offset+i*stride) for i in range(ac['count'])]
+# Baked crouch poses derived from the existing idle mesh, retaining its materials.
+import copy
+idle=next((n for n in g['nodes'] if n.get('name')=='PlayerRoot_Idle' and 'mesh' in n),None)
+if idle is not None:
+    parent=next((n for n in g['nodes'] if g['nodes'].index(idle) in n.get('children',[])),None)
+    if parent is not None:
+        for step in range(1,5):
+            amount=step/4
+            model=copy.deepcopy(g['meshes'][idle['mesh']])
+            for prim in model['primitives']:
+                coords=array_values(prim['attributes']['POSITION'],'<fff')
+                p=[]
+                for x,y,z in coords:
+                    h=max(0,min(1,y/.88))
+                    bend=math.sin(math.pi*h)
+                    p.extend((x,y-.53*amount*h,z+amount*(.24*bend-.15*h)))
+                mins=[min(p[k::3]) for k in range(3)];maxs=[max(p[k::3]) for k in range(3)]
+                prim['attributes']['POSITION']=accessor(array.array('f',p).tobytes(),'VEC3',len(p)//3,5126,34962,(mins,maxs))
+            g['meshes'].append(model)
+            pose=copy.deepcopy(idle);pose['name']='PlayerRoot_Crouch'+str(step);pose['mesh']=len(g['meshes'])-1
+            g['nodes'].append(pose);parent['children'].append(len(g['nodes'])-1)
+
+def dress(label,style):
+    shirt,pants=outfits[style]
+    fabrics=[mat(label+' jacket',shirt,.91),mat(label+' trousers',pants,.96)]
+    for n in g['nodes']:
+        if not n.get('name','').startswith(label+'_') or 'mesh' not in n:continue
+        model=g['meshes'][n['mesh']];parts=[]
+        for prim in model['primitives']:
+            coords=array_values(prim['attributes']['POSITION'],'<fff')
+            ac=g['accessors'][prim['indices']]
+            inds=array_values(prim['indices'],{5121:'<B',5123:'<H',5125:'<I'}[ac['componentType']])
+            bins=[[],[],[]]
+            for k in range(0,len(inds),3):
+                triIds=[v[0] for v in inds[k:k+3]]
+                y=sum(coords[t][1] for t in triIds)/3
+                bins[0 if .90<y<1.46 else 1 if .14<y<=.90 else 2].extend(triIds)
+            for slot,indices in enumerate(bins):
+                if indices:
+                    part=dict(prim)
+                    part['indices']=accessor(array.array('I',indices).tobytes(),'SCALAR',len(indices),5125,34963)
+                    if slot<2:part['material']=fabrics[slot]
+                    parts.append(part)
+        model['primitives']=parts
+for i in range(4):
+    name='NPC'+str(i)
+    models.instance('player-cycle',name,scale=[(1.13,.96,1.1),(.94,1.06,.96),(1.05,1,1),(.92,.93,.95)][i])
+    dress(name,i)
+    # Distinct head proportions on every animation frame, preserving UVs.
+    for n in g['nodes']:
+        if not n.get('name','').startswith(name+'_') or 'mesh' not in n:continue
+        for prim in g['meshes'][n['mesh']]['primitives']:
+            coords=array_values(prim['attributes']['POSITION'],'<fff')
+            if not coords:continue
+            p=[]
+            for x,y,z in coords:
+                blend=max(0,min(1,(y-1.42)/.16))
+                p.extend((x*(1+blend*[-.10,.09,.16,-.05][i]),y,z*(1+blend*[.10,-.08,.04,.16][i])))
+            mins=[min(p[k::3]) for k in range(3)];maxs=[max(p[k::3]) for k in range(3)]
+            prim['attributes']['POSITION']=accessor(array.array('f',p).tobytes(),'VEC3',len(p)//3,5126,34962,(mins,maxs))
+models.instance('player-cycle','Mechanic',(32.1,0,37))
+outfits.append(((.075,.19,.29),(.075,.19,.29)))
+dress('Mechanic',len(outfits)-1)
+for n in g['nodes']:
+    if n.get('name','').startswith('Mechanic_Walk'):n['scale']=[0,0,0]
+for i,xx in enumerate((-64,-58)):
+    extras=[]
+    for source in ('PoliceLivery','BeaconRedMesh','BeaconBlueMesh'):
+        shifted={}
+        for material,(p,n,u,idx) in groups[source].items():
+            coords=[v+(xx+9.4 if j%3==0 else 58 if j%3==2 else 0) for j,v in enumerate(p)]
+            shifted[material]=(coords,n,u,idx)
+        name='Yard'+str(i)+source
+        extras.append(node(name,mesh(name,shifted)))
+    models.instance('sedan','YardPolice'+str(i),(xx,0,64),rotation=(0,1,0,0),scale=(.975,1,.93),paint=(.72,.74,.72),extra=extras)
+models.instance('inspector','YardGuard',(0,0,0))
+models.instance('inspector','PlayerDisguise',(0,0,0))
+models.instance('inspector','Inspector')
+batonBlack=mat('Traffic baton black',(.025,.025,.025),.72)
+batonWhite=mat('Traffic baton white',(.9,.9,.86),.48)
+for i in range(6):
+    cyl('InspectorBaton',batonBlack if i%2==0 else batonWhite,0,.045+i*.055,0,.023,.055,12)
+cyl('InspectorBaton',batonBlack,0,-.045,0,.026,.12,12)
+node('InspectorBaton',mesh('InspectorBaton',groups['InspectorBaton']),scene=True)
+models.instance('inspector','DutyOfficer')
+for i in range(2):
+    models.instance('player-cycle','FuelCashier'+str(i),(208.5+i*3,0,-3.65))
+    dress('FuelCashier'+str(i),0)
+for i in range(2):
+    models.instance('inspector','StationStaff'+str(i),(186+i*8,0,4.35))
+# Deform only the duty officer mesh into a seated pose; patrol inspector is unchanged.
+for n in g['nodes']:
+    if not n.get('name','').startswith('DutyOfficer') or 'mesh' not in n:continue
+    model=copy.deepcopy(g['meshes'][n['mesh']])
+    for prim in model['primitives']:
+        coords=array_values(prim['attributes']['POSITION'],'<fff')
+        p=[]
+        for x,y,z in coords:
+            if y>=.88: ny=y-.40;nz=z
+            elif y>=.44: ny=.48;nz=z-(.88-y)*.90
+            else: ny=.04+y;nz=z-.396
+            p.extend((x,ny,nz))
+        mins=[min(p[k::3]) for k in range(3)];maxs=[max(p[k::3]) for k in range(3)]
+        prim['attributes']['POSITION']=accessor(array.array('f',p).tobytes(),'VEC3',len(p)//3,5126,34962,(mins,maxs))
+    g['meshes'].append(model);n['mesh']=len(g['meshes'])-1
+models.instance('player-cycle','OfficerWalk')
+outfits.append(((.065,.11,.21),(.075,.10,.14)))
+dress('OfficerWalk',len(outfits)-1)
+# Match paint primitives by name offline, including paint on the articulated doors.
+paintRows=[]
+for n in g['nodes']:
+    name=n.get('name','')
+    if not name.startswith('CarFallback') or 'mesh' not in n:continue
+    for i,pr in enumerate(g['meshes'][n['mesh']]['primitives']):
+        if g['materials'][pr['material']]['name'] in ('paint','paint_body'):
+            paintRows.append(f"{name} {i}")
+(out/'paint_parts.txt').write_text('\n'.join(paintRows))
+# Select wheel assembly roots, not their individual child meshes.
+import re
+wheelRows=[]
+for i,n in enumerate(g['nodes']):
+    name=n.get('name','')
+    if not re.match(r'^(CarFallback[0-5]|PoliceCar)_',name):continue
+    if not re.search(r'(wheel|tyre|tire|rim)',name,re.I):continue
+    parent=next((p for p in g['nodes'] if i in p.get('children',[])),{})
+    if re.search(r'(wheel|tyre|tire|rim)',parent.get('name',''),re.I):continue
+    wheelRows.append(name)
+(out/'wheel_parts.txt').write_text('\n'.join(wheelRows))
+credits.extend([
+    'Family Sedan v1, CC0 1.0: https://tevy.dev/models/family-sedan',
+    'Casual Walker v1, CC0 1.0: https://tevy.dev/models/casual-walker',
+    'Traffic Police Officer, CC0 1.0: https://mint.gg/free-3d-models/traffic-police-officer',
+    'Models converted to uncompressed static glTF for mobile rendering.'
+])
+# Optional actual CC0 street lamp from Poly Haven, embedded with all dependencies.
+def append_polyhaven_model(asset_id,position):
+    info=poly_info(asset_id);level=info['gltf']['1k'];entry=level.get('gltf') or level.get('glTF')
+    if not entry:raise ValueError('No glTF entry')
+    from urllib.parse import urljoin,unquote
+    src=json.loads(get_url(entry['url'])); inc=entry.get('include',{})
+    def dep(uri):
+        u=inc.get(uri) or inc.get(unquote(uri))
+        return get_url(u['url'] if isinstance(u,dict) and 'url' in u else urljoin(entry['url'],uri))
+    # Resolve all external bytes before mutating the destination.
+    buffers=[dep(b['uri']) for b in src.get('buffers',[])]
+    images=[dep(i['uri']) if 'uri' in i else None for i in src.get('images',[])]
+    if src.get('skins') or src.get('animations'):raise ValueError('Expected static prop')
+    if src.get('extensionsRequired'):raise ValueError('Unsupported requiring extensions')
+    keys=['bufferViews','accessors','images','samplers','textures','materials','meshes','nodes'];off={k:len(g[k]) for k in keys}
+    bo=[]
+    for b in buffers:
+        while len(blob)%4:blob.append(0)
+        bo.append(len(blob));blob.extend(b)
+    for v in src.get('bufferViews',[]):
+        v=dict(v);v['byteOffset']=v.get('byteOffset',0)+bo[v['buffer']];v['buffer']=0;g['bufferViews'].append(v)
+    for a in src.get('accessors',[]):
+        a=dict(a)
+        if 'bufferView' in a:a['bufferView']+=off['bufferViews']
+        if 'sparse' in a:
+            for k in ['indices','values']:a['sparse'][k]['bufferView']+=off['bufferViews']
+        g['accessors'].append(a)
+    for i,data in zip(src.get('images',[]),images):
+        i=dict(i)
+        if data is not None:
+            uri=i.pop('uri');i['bufferView']=append(data);i['mimeType']=i.get('mimeType','image/png' if uri.lower().endswith('.png') else 'image/jpeg')
+        else:i['bufferView']+=off['bufferViews']
+        g['images'].append(i)
+    g['samplers'].extend(src.get('samplers',[]))
+    for t in src.get('textures',[]):
+        if 'sampler' in t:t['sampler']+=off['samplers']
+        if 'source' in t:t['source']+=off['images']
+        g['textures'].append(t)
+    def remap_textures(obj):
+        if isinstance(obj,dict):
+            for k,v in obj.items():
+                if k.lower().endswith('texture') and isinstance(v,dict) and 'index' in v:v['index']+=off['textures']
+                else:remap_textures(v)
+        elif isinstance(obj,list):
+            for item in obj:remap_textures(item)
+    for m in src.get('materials',[]):remap_textures(m);g['materials'].append(m)
+    for m in src.get('meshes',[]):
+        for p in m['primitives']:
+            if 'indices' in p:p['indices']+=off['accessors']
+            if 'material' in p:p['material']+=off['materials']
+            p['attributes']={k:v+off['accessors'] for k,v in p['attributes'].items()}
+        g['meshes'].append(m)
+    for n in src.get('nodes',[]):
+        if 'mesh' in n:n['mesh']+=off['meshes']
+        if 'children' in n:n['children']=[k+off['nodes'] for k in n['children']]
+        g['nodes'].append(n)
+    roots=[i+off['nodes'] for i in src['scenes'][src.get('scene',0)]['nodes']]
+    placed=node('PolyHaven street lamp',translation=position,children=roots)
+    node('StreetPole14',children=[placed],scene=True)
+    if src.get('extensionsUsed'):g['extensionsUsed']=list(set(g.get('extensionsUsed',[])+src['extensionsUsed']))
+    credits.append('CC0 model: https://polyhaven.com/a/'+asset_id+' — Josh Dean')
+lamp_imported=False
+if args.download:
+    try:
+        append_polyhaven_model('street_lamp_01',[7.15,.12,6.5]);lamp_imported=True
+    except Exception as e:print('Optional lamp unavailable:',str(e)[:160])
+if not lamp_imported:
+    cyl('StreetPole14',steel,7.15,2.55,6.5,.075,5.1,12)
+    box('StreetPole14',light,7.15,5.02,6.5,.5,.12,.3)
+    node('StreetPole14',mesh('StreetPole14',groups['StreetPole14']),scene=True)
+# The procedural player is always available. Avoid downloading an unused avatar
+# that cannot be loaded safely on the target device.
+# Real photograph-based sky for Filament cmgen (optional).
+if args.download:
+    try:
+        sky_asset='kloofendal_38d_partly_cloudy_puresky'
+        files=poly_info(sky_asset)
+        f=next((group[res]['hdr'] for res in ('2k','1k') for group in files.values() if isinstance(group,dict) and res in group and 'hdr' in group[res]),None)
+        if f is None:raise ValueError('HDRI map not listed')
+        (cache/'sky.hdr').write_bytes(get_url(f['url']))
+        credits.append('CC0 HDRI: https://polyhaven.com/a/'+sky_asset+' — Greg Zaal, Jarod Guest')
+        print('Downloaded photographic sky')
+    except Exception as e:print('Optional sky unavailable:',str(e)[:160])
+# Write binary glTF and native collision data.
+while len(blob)%4:blob.append(0)
+g['buffers'][0]['byteLength']=len(blob)
+j=json.dumps(g,separators=(',',':'),ensure_ascii=False).encode()
+j+=b' '*(-len(j)%4)
+data=struct.pack('<4sII',b'glTF',2,12+8+len(j)+8+len(blob))+struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(blob),b'BIN\0')+blob
+(out/'street.glb').write_bytes(data)
+(out/'colliders.txt').write_text('\n'.join(' '.join(str(round(v,4)) for v in row) for row in colliders))
+(out/'credits.txt').write_text('\n'.join(credits))
+print(f'Generated {len(data)/1048576:.1f} MiB scene, {len(g["meshes"])} meshes, {len(g["materials"])} materials, {len(colliders)} colliders')
+
+
+# Low-volume, seamless original outdoor ambience for the Android audio loop.
+import wave
+rate=22050
+duration=12
+rng=random.Random(921)
+samples=array.array('h')
+low=0.0
+for i in range(rate*duration):
+    t=i/rate
+    # Taper the ends so the loop joins cleanly.
+    edge=min(1.,t/.10,(duration-t)/.10)
+    noise=rng.uniform(-1,1)
+    low=.985*low+.015*noise
+    traffic=0.
+    for center in (2.5,7.8,10.3):
+        envelope=math.exp(-((t-center)/.72)**2)
+        traffic+=envelope*(.022*math.sin(2*math.pi*(72*t+1.6*math.sin(t)))+.05*low)
+    value=edge*(.10*low+.003*noise+traffic)
+    samples.append(int(max(-1,min(1,value))*32767))
+if __import__('sys').byteorder!='little':samples.byteswap()
+with wave.open(str(out/'city_ambience.wav'),'wb') as f:
+    f.setnchannels(1);f.setsampwidth(2);f.setframerate(rate);f.writeframes(samples.tobytes())
+
+# Short original impulse effects for simultaneous mobile playback.
+for name,baseHz,decay in [('pistol',145,.058),('rifle',94,.083)]:
+    samples=array.array('h');low=0
+    for i in range(int(.52*rate)):
+        t=i/rate;noise=rng.uniform(-1,1);low=.58*low+.42*noise
+        tail=.10*math.exp(-abs(t-.097)/.035)*noise
+        value=(.64*low+.24*math.sin(2*math.pi*baseHz*t))*math.exp(-t/decay)+tail
+        samples.append(int(32767*max(-1,min(1,value))*min(1,i/8)))
+    if __import__('sys').byteorder!='little':samples.byteswap()
+    with wave.open(str(out/(name+'.wav')),'wb') as f:
+        f.setparams((1,2,rate,0,'NONE','not compressed'));f.writeframes(samples.tobytes())
