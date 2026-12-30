@@ -1,0 +1,30 @@
+name: Build iPhone web
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.64'
+      - run: pip install pillow
+      - run: python tools/build_scene.py --download
+      - run: emcmake cmake -S web -B build-web -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build-web -j2
+      - run: |
+          mkdir -p dist
+          cp web/index.html web/main.js web/manifest.json dist/
+          cp build-web/district.js build-web/district.wasm dist/
+          cp app/src/main/assets/street.glb app/src/main/assets/colliders.txt dist/
+          curl -fL https://cdn.jsdelivr.net/npm/filament@1.66.0/filament.js -o dist/filament.js
+          curl -fL https://cdn.jsdelivr.net/npm/filament@1.66.0/filament.wasm -o dist/filament.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: district-ios-web
+          path: dist
