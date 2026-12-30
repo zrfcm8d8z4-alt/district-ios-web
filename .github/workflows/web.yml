@@ -23,7 +23,7 @@ jobs:
             curl -fL "https://raw.githubusercontent.com/zrfcm8d8z4-alt/native-fps-android/1464b13e71d8e868b81a53e95deeca04a6426fca/tools/assets/$model.glb.gz" -o "tools/assets/$model.glb.gz"
           done
       - run: python tools/build_scene.py --download
-      - run: emcmake cmake -S web -B build-web -DCMAKE_BUILD_TYPE=Release
+      - run: emcmake cmake -S web -B build-web -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
       - run: cmake --build build-web -j2
       - run: |
           mkdir -p dist
