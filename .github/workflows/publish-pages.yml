@@ -1,5 +1,8 @@
 name: Publish iPhone web
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-pages.yml']
   workflow_run:
     workflows: ["Build iPhone web"]
     types: [completed]
@@ -15,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
